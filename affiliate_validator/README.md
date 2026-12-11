@@ -26,6 +26,10 @@ Optional:
 
 The only required OMS columns are **Order Number, Channel, Order Status, Brand**. If DG Lab renames one, the app names the missing column instead of failing silently.
 
+## Browser version (no install, works where .exe downloads are blocked)
+`web/AffiliateValidator.html` is the same tool as a single offline web page: double-click it, choose the OMS export, click Run, then Download.
+The file is processed inside the browser and never uploaded. Build it with `python web/build_web.py path/to/xlsx.full.min.js` (SheetJS from `npm pack xlsx@0.18.5`).
+
 ## Get the app
 Every change pushed to this folder triggers a GitHub Actions build: **Actions → Build Affiliate Validator (Windows) → latest run → Artifacts → AffiliateValidator-windows**.
 

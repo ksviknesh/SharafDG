@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Affiliate Order Validator</title>
+<style>
+  :root { --ink:#1d2433; --muted:#5b6475; --line:#d9dee7; --bg:#f6f7f9; --card:#fff; --accent:#0b6bcb; --ok:#1a7f37; --err:#b42318; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width:820px; margin:32px auto; padding:0 20px; }
+  h1 { font-size:24px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:20px; margin-bottom:16px; }
+  .row { display:grid; grid-template-columns:260px 1fr; gap:12px; align-items:center; padding:8px 0; border-bottom:1px solid #eef0f4; }
+  .row:last-child { border-bottom:0; }
+  .row label { font-weight:600; }
+  .row small { display:block; font-weight:400; color:var(--muted); }
+  input[type=file] { width:100%; }
+  button { font:inherit; font-weight:600; padding:10px 22px; border-radius:8px; border:1px solid var(--accent); cursor:pointer; }
+  #run { background:var(--accent); color:#fff; }
+  #run:disabled { opacity:.5; cursor:default; }
+  #dl { background:#fff; color:var(--accent); display:none; margin-left:8px; }
+  #status { margin-left:12px; color:var(--muted); }
+  pre { background:#fafbfc; border:1px solid var(--line); border-radius:8px; padding:14px; white-space:pre-wrap; font:13px/1.55 Consolas, "Cascadia Mono", monospace; min-height:120px; margin:0; }
+  .ok { color:var(--ok); } .err { color:var(--err); }
+  footer { color:var(--muted); font-size:13px; }
+  @media (max-width:640px) { .row { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Affiliate Order Validator</h1>
+  <p class="sub">Choose the OMS export and click Run. No column reordering or renaming needed. Your file is processed on this computer and never uploaded.</p>
+
+  <div class="card">
+    <div class="row"><label for="oms">1. OMS export <small>Required. .xlsx or .csv, as downloaded from OMS</small></label><input id="oms" type="file" accept=".xlsx,.xls,.csv"></div>
+    <div class="row"><label for="ref">Ref.xlsx <small>Optional. Flags columns DG Lab added or removed</small></label><input id="ref" type="file" accept=".xlsx,.xls"></div>
+    <div class="row"><label for="prev">Old ValidatorFile to compare <small>Optional. Checks the result order by order</small></label><input id="prev" type="file" accept=".xlsx,.xls,.csv"></div>
+  </div>
+
+  <div class="card">
+    <button id="run" disabled>Run</button><button id="dl">Download ValidatorFile.xlsx</button><span id="status">Choose the OMS export to begin.</span>
+  </div>
+
+  <div class="card"><pre id="log">Ready.</pre></div>
+  <footer>Rules: website orders only (W…); split orders (-A, -B) merged; one row per order; an order is Cancelled if any part is cancelled or it is not yet Delivered/Collected; an order is Apple if any line item is Apple.</footer>
+</main>
+
+<script>/*__SHEETJS__*/</script>
+<script>
+"use strict";
+const REQUIRED = ["Order Number", "Channel", "Order Status", "Brand"];
+const OUT_COLS = ["Order Number", "Channel", "Order Status", "Brand"];
+const FINAL = { delivered: "Delivered", collected: "Collected", cancelled: "Cancelled" };
+const ORDER_RE = /^\s*(W\d+)(?:-[A-Za-z]+)?\s*$/;
+
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => n.toLocaleString("en-US");
+let lastOutput = null;
+
+function log(msg, cls) {
+  const el = $("log");
+  if (el.dataset.fresh !== "1") { el.textContent = ""; el.dataset.fresh = "1"; }
+  const span = document.createElement("span");
+  if (cls) span.className = cls;
+  span.textContent = msg + "\n";
+  el.appendChild(span);
+}
+
+async function readRows(file) {
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type: "array", raw: file.name.toLowerCase().endsWith(".csv"), dense: true });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: "", blankrows: false });
+  const header = (rows.shift() || []).map((h) => String(h).trim());
+  return { header, rows };
+}
+
+function counts(values) {
+  const m = new Map();
+  for (const v of values) m.set(v, (m.get(v) || 0) + 1);
+  return [...m.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${fmt(v)}`).join(", ");
+}
+
+function buildValidator(header, rows, refHeader) {
+  const idx = {};
+  header.forEach((h, i) => { if (!(h in idx)) idx[h] = i; });
+  const missing = REQUIRED.filter((c) => !(c in idx));
+  if (missing.length) {
+    throw new Error("The OMS file is missing these columns: " + missing.join(", ") +
+      ".\nCheck whether DG Lab renamed them and rename them back in the file.");
+  }
+  const notes = [];
+  if (refHeader) {
+    const added = header.filter((c) => c && !refHeader.includes(c));
+    const gone = refHeader.filter((c) => c && !header.includes(c));
+    if (added.length) notes.push("New columns vs Ref.xlsx (ignored): " + added.slice(0, 10).join(", "));
+    if (gone.length) notes.push("Columns in Ref.xlsx but not in OMS file: " + gone.slice(0, 10).join(", "));
+  }
+
+  const orders = new Map();          // keeps first-appearance order
+  let dropped = 0, stripped = 0;
+  const droppedEx = [];
+  for (const r of rows) {
+    const raw = String(r[idx["Order Number"]] ?? "").trim();
+    const m = ORDER_RE.exec(raw);
+    if (!m) {
+      dropped++;
+      if (droppedEx.length < 5 && !droppedEx.includes(raw)) droppedEx.push(raw);
+      continue;
+    }
+    const base = m[1];
+    if (raw !== base) stripped++;
+    const status = String(r[idx["Order Status"]] ?? "").trim();
+    const cancel = status.toLowerCase() === "cancelled";
+    const apple = String(r[idx["Brand"]] ?? "").trim().toLowerCase() === "apple";
+    let o = orders.get(base);
+    if (!o) {
+      o = { channel: String(r[idx["Channel"]] ?? "").trim(), firstStatus: status, firstCancel: cancel, anyCancel: false, anyApple: false };
+      orders.set(base, o);
+    }
+    o.anyCancel = o.anyCancel || cancel;
+    o.anyApple = o.anyApple || apple;
+  }
+
+  let byOrderRule = 0, notFinal = 0;
+  const out = [];
+  for (const [no, o] of orders) {
+    let st = o.anyCancel ? "Cancelled" : o.firstStatus;
+    if (o.anyCancel && !o.firstCancel) byOrderRule++;
+    const norm = FINAL[st.toLowerCase()];
+    if (!norm) notFinal++;
+    st = norm || "Cancelled";
+    out.push([no, o.channel, st, o.anyApple ? "Apple" : "Non-Apple"]);
+  }
+  const summary = [
+    `OMS lines read:            ${fmt(rows.length)}`,
+    `Orders in ValidatorFile:   ${fmt(out.length)}  (one row per order)`,
+    `Dropped (not W orders):    ${fmt(dropped)}`,
+    `Split suffix removed:      ${fmt(stripped)} lines`,
+    `Set to Cancelled (another part of the order cancelled): ${fmt(byOrderRule)} orders`,
+    `Set to Cancelled (not yet delivered/collected):         ${fmt(notFinal)} orders`,
+    "Orders by status:  " + counts(out.map((r) => r[2])),
+    "Orders by brand:   " + counts(out.map((r) => r[3])),
+    "Orders by channel: " + counts(out.map((r) => r[1])),
+  ];
+  if (droppedEx.length) summary.push("Dropped examples: " + droppedEx.join(", "));
+  return { out, summary, notes };
+}
+
+function compareWithPrevious(out, prev) {
+  const pi = {};
+  prev.header.forEach((h, i) => { if (!(h in pi)) pi[h] = i; });
+  if (!("Order Number" in pi)) return ["Previous file has no 'Order Number' column - nothing to compare."];
+  const cols = OUT_COLS.filter((c) => c !== "Order Number" && c in pi);
+  const old = new Map();
+  for (const r of prev.rows) {
+    const no = String(r[pi["Order Number"]] ?? "").trim();
+    if (!no) continue;
+    let o = old.get(no);
+    if (!o) { o = {}; cols.forEach((c) => { o[c] = String(r[pi[c]] ?? "").trim(); }); old.set(no, o); }
+    if ("Brand" in pi && String(r[pi["Brand"]] ?? "").trim() === "Apple") o["Brand"] = "Apple";
+  }
+  const neu = new Map(out.map((r) => [r[0], { "Channel": r[1], "Order Status": r[2], "Brand": r[3] }]));
+  const both = [...neu.keys()].filter((k) => old.has(k));
+  const onlyNew = [...neu.keys()].filter((k) => !old.has(k));
+  const onlyOld = [...old.keys()].filter((k) => !neu.has(k));
+  const lines = [`Previous file: ${fmt(old.size)} orders   New file: ${fmt(neu.size)} orders   In both: ${fmt(both.length)}`];
+  if (onlyNew.length) lines.push(`  Only in new file: ${fmt(onlyNew.length)} (e.g. ${onlyNew.slice(0, 3).join(", ")})`);
+  if (onlyOld.length) lines.push(`  Only in previous file: ${fmt(onlyOld.length)} (e.g. ${onlyOld.slice(0, 3).join(", ")})`);
+  for (const c of cols) {
+    const diff = both.filter((k) => neu.get(k)[c] !== old.get(k)[c]);
+    lines.push(`  ${c}: ${fmt(both.length - diff.length)} of ${fmt(both.length)} orders match` +
+      (diff.length ? ` (differ e.g. ${diff.slice(0, 3).join(", ")})` : ""));
+  }
+  return lines;
+}
+
+function makeWorkbook(out) {
+  const ws = XLSX.utils.aoa_to_sheet([OUT_COLS, ...out]);
+  ws["!cols"] = [{ wch: 14 }, { wch: 12 }, { wch: 14 }, { wch: 11 }];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Sheet1");
+  return wb;
+}
+
+$("oms").addEventListener("change", () => {
+  $("run").disabled = !$("oms").files.length;
+  $("status").textContent = $("oms").files.length ? "Ready. Click Run." : "Choose the OMS export to begin.";
+});
+
+$("run").addEventListener("click", async () => {
+  const file = $("oms").files[0];
+  if (!file) return;
+  $("run").disabled = true; $("dl").style.display = "none"; lastOutput = null;
+  $("log").dataset.fresh = "0";
+  $("status").textContent = "Working...";
+  await new Promise((r) => setTimeout(r, 30));
+  try {
+    log(`Reading ${file.name} (${(file.size / 1048576).toFixed(1)} MB)...`);
+    const t0 = performance.now();
+    const { header, rows } = await readRows(file);
+    const refHeader = $("ref").files[0] ? (await readRows($("ref").files[0])).header : null;
+    const { out, summary, notes } = buildValidator(header, rows, refHeader);
+    notes.forEach((n) => log("Note: " + n));
+    log("");
+    summary.forEach((s) => log(s));
+    if ($("prev").files[0]) {
+      log("");
+      log("Check against the previous ValidatorFile:");
+      compareWithPrevious(out, await readRows($("prev").files[0])).forEach((s) => log(s));
+    }
+    lastOutput = out;
+    window.__lastOutput = out;
+    log("");
+    log(`Done in ${((performance.now() - t0) / 1000).toFixed(1)} s. Click "Download ValidatorFile.xlsx".`, "ok");
+    $("dl").style.display = "inline-block";
+    $("status").textContent = "Done.";
+  } catch (e) {
+    log("Stopped: " + e.message, "err");
+    $("status").textContent = "Stopped - see message below.";
+  } finally {
+    $("run").disabled = false;
+  }
+});
+
+$("dl").addEventListener("click", () => {
+  if (lastOutput) XLSX.writeFile(makeWorkbook(lastOutput), "ValidatorFile.xlsx");
+});
+</script>
+</body>
+</html>
