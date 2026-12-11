@@ -1,0 +1,25 @@
+name: Build Affiliate Validator (Windows)
+
+on:
+  push:
+    paths: ["affiliate_validator/**", ".github/workflows/build-affiliate-validator.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: affiliate_validator
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest pyinstaller
+      - run: python -m pytest -q tests
+      - run: pyinstaller --noconfirm --onefile --windowed --name AffiliateValidator app.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AffiliateValidator-windows
+          path: affiliate_validator/dist/AffiliateValidator.exe
