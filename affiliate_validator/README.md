@@ -7,11 +7,11 @@ One-click replacement for the old OMS validation routine (reorder columns, save 
 2. Double-click it. Click **Browse...** and choose the OMS export, exactly as downloaded from OMS.
    - No need to reorder columns, rename the file or use `Ref.xlsx`.
 3. Click **Run**. `ValidatorFile.xlsx` is saved next to the OMS file after a few seconds.
-4. Read the summary in the window: lines in and out, dropped lines, status and brand split.
+4. Read the summary in the window: lines read, orders out, dropped lines, and orders by status and brand.
 
 Optional:
 - **Ref.xlsx**: lists any columns DG Lab added or removed, for information only.
-- **Old ValidatorFile to compare**: checks the new result line by line against a file made by the old .exe tools from the same OMS export.
+- **Old ValidatorFile to compare**: checks the new result order by order against an older ValidatorFile (line-level files are rolled up to orders first).
 
 ## What it does
 | Rule | Detail |
@@ -20,8 +20,9 @@ Optional:
 | Split orders merged | `W6197830-A` and `-B` become `W6197830`. |
 | One status per order | If any part of an order is Cancelled, the whole order is Cancelled. |
 | Unfinished orders | Statuses other than Delivered / Collected / Cancelled (e.g. New, Invoiced) become Cancelled, because they are not payable. |
-| Apple flag | `Apple` if the OMS Brand is Apple, otherwise `Non-Apple`. |
-| Output | 4 columns: Order Number, Channel, Order Status, Brand. One row per OMS line, in OMS order. |
+| One row per order | No duplicate orders. Line items are rolled up into their order. |
+| Apple flag | An order is `Apple` if **any** of its line items has OMS Brand = Apple, otherwise `Non-Apple`. |
+| Output | 4 columns: Order Number, Channel, Order Status, Brand. Orders in the sequence they appear in the OMS file. |
 
 The only required OMS columns are **Order Number, Channel, Order Status, Brand**. If DG Lab renames one, the app names the missing column instead of failing silently.
 

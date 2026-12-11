@@ -28,17 +28,34 @@ def test_rules_end_to_end():
     ])
     out, s = vc.build_validator(df)
     assert list(out.columns) == vc.OUTPUT_COLUMNS
-    assert out.values.tolist() == [
-        ["W100", "Website", "Delivered", "Apple"],
-        ["W100", "Website", "Delivered", "Non-Apple"],
-        ["W200", "Website", "Cancelled", "Non-Apple"],
+    assert out.values.tolist() == [                      # one row per order, no duplicates
+        ["W100", "Website", "Delivered", "Apple"],       # has an Apple line -> Apple order
         ["W200", "Website", "Cancelled", "Non-Apple"],
         ["W300", "VAS", "Cancelled", "Non-Apple"],
         ["W400", "Website", "Delivered", "Non-Apple"],
         ["W500", "Store Staff", "Collected", "Apple"],
     ]
-    assert s.rows_in == 9 and s.rows_out == 7 and s.dropped_non_website == 2
-    assert s.suffix_stripped == 3 and s.cancelled_by_order_rule == 1 and s.cancelled_not_final == 1
+    assert out["Order Number"].is_unique
+    assert s.rows_in == 9 and s.orders_out == 5 and s.dropped_non_website == 2
+    assert s.suffix_stripped == 3 and s.cancelled_by_order_rule == 0 and s.cancelled_not_final == 1
+
+
+def test_apple_if_any_line_is_apple_across_split_orders():
+    df = oms([
+        ["W9-A", "Website", "Delivered", "no", "Samsung", "TV"],
+        ["W9-B", "Website", "Delivered", "no", "Apple", "iPad"],
+        ["W8", "Website", "Cancelled", "no", "LG", "Fridge"],
+        ["W8", "Website", "Cancelled", "no", "Misc Acc", "Shipping"],
+    ])
+    out, s = vc.build_validator(df)
+    assert out.values.tolist() == [["W9", "Website", "Delivered", "Apple"], ["W8", "Website", "Cancelled", "Non-Apple"]]
+
+
+def test_later_cancelled_part_cancels_whole_order():
+    df = oms([["W7-A", "Website", "Delivered", "no", "Sony", "x"], ["W7-B", "Website", "Cancelled", "no", "Sony", "y"]])
+    out, s = vc.build_validator(df)
+    assert out.values.tolist() == [["W7", "Website", "Cancelled", "Non-Apple"]]
+    assert s.cancelled_by_order_rule == 1
 
 
 def test_column_order_does_not_matter_and_extra_columns_ignored():
@@ -61,6 +78,7 @@ def test_file_round_trip_and_compare(tmp_path):
     s = vc.run(src, dst, log=lambda m: None)
     back = pd.read_excel(dst, dtype=str)
     assert back.values.tolist() == [["W1", "Website", "Delivered", "Apple"], ["W2", "VAS", "Cancelled", "Non-Apple"]]
-    assert s.rows_out == 2
+    assert s.orders_out == 2
     report = vc.compare_with_previous(back, dst)
-    assert all("100.00%" in line for line in report[1:])
+    assert "In both: 2" in report[0]
+    assert all("2 of 2 orders match" in line for line in report[1:])

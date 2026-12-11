@@ -13,8 +13,9 @@ Rules (reverse-engineered from the original Step1.exe / Step2.exe output):
      Delivered / Collected at that point (e.g. New, Invoiced, Shipped) is not
      payable, so it is Cancelled. "Has Pending Cancellation" is ignored: the
      old tool kept delivered orders as Delivered even when it said yes.
-  4. Brand becomes "Apple" when the OMS Brand column is Apple, else "Non-Apple".
-  5. Row order follows the OMS file; one output row per OMS line.
+  4. One row per order (no duplicates). Brand is "Apple" if ANY line of the
+     order has OMS Brand = Apple, otherwise "Non-Apple".
+  5. Orders appear in the order they first appear in the OMS file.
 """
 from __future__ import annotations
 
@@ -53,14 +54,14 @@ class Summary:
     def lines(self) -> list[str]:
         out = [
             f"OMS lines read:            {self.rows_in:,}",
-            f"Lines in ValidatorFile:    {self.rows_out:,}  ({self.orders_out:,} orders)",
+            f"Orders in ValidatorFile:   {self.orders_out:,}  (one row per order)",
             f"Dropped (not W orders):    {self.dropped_non_website:,}",
             f"Split suffix removed:      {self.suffix_stripped:,} lines",
-            f"Set to Cancelled (another part of the order cancelled): {self.cancelled_by_order_rule:,} lines",
-            f"Set to Cancelled (not yet delivered/collected):         {self.cancelled_not_final:,} lines",
-            "Status:  " + ", ".join(f"{k} {v:,}" for k, v in self.status_counts.items()),
-            "Brand:   " + ", ".join(f"{k} {v:,}" for k, v in self.brand_counts.items()),
-            "Channel: " + ", ".join(f"{k} {v:,}" for k, v in self.channel_counts.items()),
+            f"Set to Cancelled (another part of the order cancelled): {self.cancelled_by_order_rule:,} orders",
+            f"Set to Cancelled (not yet delivered/collected):         {self.cancelled_not_final:,} orders",
+            "Orders by status:  " + ", ".join(f"{k} {v:,}" for k, v in self.status_counts.items()),
+            "Orders by brand:   " + ", ".join(f"{k} {v:,}" for k, v in self.brand_counts.items()),
+            "Orders by channel: " + ", ".join(f"{k} {v:,}" for k, v in self.channel_counts.items()),
         ]
         if self.dropped_examples:
             out.append("Dropped examples: " + ", ".join(self.dropped_examples))
@@ -125,28 +126,35 @@ def build_validator(df: pd.DataFrame, ref_headers: list[str] | None = None) -> t
     w["_base"] = base[keep]
     s.suffix_stripped = int((raw_no[keep] != w["_base"]).sum())
 
-    status = w["Order Status"].astype(str).str.strip()
-    line_cancelled = status.str.lower().eq("cancelled")
-    order_cancelled = line_cancelled.groupby(w["_base"]).transform("any")
-    first_status = status.groupby(w["_base"]).transform("first")
+    w["_status"] = w["Order Status"].astype(str).str.strip()
+    w["_cancel"] = w["_status"].str.lower().eq("cancelled")
+    w["_apple"] = w["Brand"].astype(str).str.strip().str.lower().eq("apple")
+    w["_channel"] = w["Channel"].astype(str).str.strip()
 
-    final = first_status.where(~order_cancelled, "Cancelled")
-    s.cancelled_by_order_rule = int((order_cancelled & ~line_cancelled).sum())
+    g = w.groupby("_base", sort=False)
+    orders = pd.DataFrame({
+        "first_status": g["_status"].first(),
+        "first_cancel": g["_cancel"].first(),
+        "any_cancel": g["_cancel"].any(),
+        "any_apple": g["_apple"].any(),
+        "channel": g["_channel"].first(),
+    })
+
+    final = orders["first_status"].where(~orders["any_cancel"], "Cancelled")
+    s.cancelled_by_order_rule = int((orders["any_cancel"] & ~orders["first_cancel"]).sum())
     norm = final.str.lower().map(FINAL_STATUSES)
     s.cancelled_not_final = int(norm.isna().sum())
     final = norm.fillna("Cancelled")
 
-    brand = w["Brand"].astype(str).str.strip().str.lower().eq("apple").map({True: "Apple", False: "Non-Apple"})
-
     out = pd.DataFrame({
-        "Order Number": w["_base"].values,
-        "Channel": w["Channel"].astype(str).str.strip().values,
+        "Order Number": orders.index.values,
+        "Channel": orders["channel"].values,
         "Order Status": final.values,
-        "Brand": brand.values,
+        "Brand": orders["any_apple"].map({True: "Apple", False: "Non-Apple"}).values,
     }, columns=OUTPUT_COLUMNS)
 
     s.rows_out = len(out)
-    s.orders_out = int(out["Order Number"].nunique())
+    s.orders_out = len(out)
     s.status_counts = out["Order Status"].value_counts().to_dict()
     s.brand_counts = out["Brand"].value_counts().to_dict()
     s.channel_counts = out["Channel"].value_counts().to_dict()
@@ -158,18 +166,32 @@ def write_validator(out: pd.DataFrame, path: str | Path) -> None:
 
 
 def compare_with_previous(new: pd.DataFrame, previous_path: str | Path) -> list[str]:
-    """Line-by-line check against a ValidatorFile made by the old tool (same OMS input)."""
+    """Order-by-order check against an older ValidatorFile (old line-level files are rolled up first)."""
     old = read_table(previous_path)
     old.columns = [str(c).strip() for c in old.columns]
     old = old[[c for c in OUTPUT_COLUMNS if c in old.columns]].astype(str)
-    lines = [f"Previous file: {len(old):,} lines   New file: {len(new):,} lines"]
-    n = min(len(old), len(new))
-    if n == 0:
-        return lines + ["Nothing to compare."]
-    a, b = new.iloc[:n].reset_index(drop=True), old.iloc[:n].reset_index(drop=True)
-    for col in old.columns:
-        diff = int((a[col].astype(str) != b[col]).sum())
-        lines.append(f"  {col}: {n - diff:,} of {n:,} match ({(n - diff) / n:.2%})")
+    if "Order Number" not in old.columns:
+        return ["Previous file has no 'Order Number' column - nothing to compare."]
+    agg = {c: "first" for c in old.columns if c not in ("Order Number", "Brand")}
+    if "Brand" in old.columns:
+        agg["Brand"] = lambda b: "Apple" if (b == "Apple").any() else "Non-Apple"
+    old_o = old.groupby("Order Number", sort=False).agg(agg) if agg else old.drop_duplicates().set_index("Order Number")
+    new_o = new.set_index("Order Number")
+    both = new_o.index.intersection(old_o.index)
+    lines = [f"Previous file: {len(old_o):,} orders   New file: {len(new_o):,} orders   In both: {len(both):,}"]
+    only_new, only_old = new_o.index.difference(old_o.index), old_o.index.difference(new_o.index)
+    if len(only_new):
+        lines.append(f"  Only in new file: {len(only_new):,} (e.g. {', '.join(only_new[:3])})")
+    if len(only_old):
+        lines.append(f"  Only in previous file: {len(only_old):,} (e.g. {', '.join(only_old[:3])})")
+    for col in old_o.columns:
+        a, b = new_o.loc[both, col].astype(str), old_o.loc[both, col].astype(str)
+        diff = a != b
+        n = len(both)
+        line = f"  {col}: {n - int(diff.sum()):,} of {n:,} orders match"
+        if diff.any():
+            line += f" (differ e.g. {', '.join(both[diff.values][:3])})"
+        lines.append(line)
     return lines
 
 
